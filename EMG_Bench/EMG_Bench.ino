@@ -1,32 +1,28 @@
-// Regaining Control | Leonardo v0.3.0-test | protected ENV -> A0
-// AI-assisted test sketch. Arduino Mouse library: https://docs.arduino.cc/libraries/mouse/
-// Serial 9600. p = preview, m = live after preview, x = stop.
-// ClickTest.html uses w instead of m and sends '.' while its target is active.
+// Regaining Control | Arduino Leonardo | v0.4 background left click
+// Protected ENV -> A0. No cursor movement, keyboard output or focus checks.
+// Serial Monitor: send s to start, x to stop. The optional PC app uses w and .
 #include <Mouse.h>
 
-// 17 Dec: settled rest 2-3, sustained effort 7-16 (10-bit ADC counts).
-const int PRESS = 7, RELEASE = 4;
-const byte HIGH_BLOCKS = 4, LOW_BLOCKS = 16;  // about 44 ms / 176 ms
-const unsigned long MAX_RUN_MS = 60000;
-enum Mode { OFF, PREVIEW, LIVE };
+const int PRESS = 7, RELEASE = 4;   // ADC counts from the earlier arm test
+const byte HIGH_BLOCKS = 4, LOW_BLOCKS = 16;
+enum Mode { OFF, WAIT_REST, ACTIVE };
 Mode mode = OFF;
-bool connected = false, ready = false, tested = false, web = false;
+bool connected = false, watchdog = false, ready = false;
 byte highs = 0, lows = 0;
-unsigned long startMs = 0, lastHit = 0, lastReport = 0, lastBeat = 0;
+unsigned long quietSince, lastClick, lastBeat, lastReport;
 
-void resetState() {
+void stopClicks() {
   mode = OFF;
-  ready = tested = web = false;
+  ready = watchdog = false;
   highs = lows = 0;
   digitalWrite(LED_BUILTIN, LOW);
 }
 
-// Match the ten-sample averaging used during the A0 recording.
 int readENV() {
   int sum = 0;
   for (byte i = 0; i < 10; i++) {
     int raw = analogRead(A0);
-    if (raw >= 970) return -1;  // near full scale; software cannot protect A0
+    if (raw >= 970) return -1;   // Software stop only. Keep hardware protection.
     sum += raw;
     delay(1);
   }
@@ -35,92 +31,72 @@ int readENV() {
 
 void setup() {
   pinMode(LED_BUILTIN, OUTPUT);
-  resetState();
+  stopClicks();
   Serial.begin(9600);
   Mouse.begin();
 }
 
 void loop() {
-  if (!Serial.dtr()) {
-    resetState();
+  if (!Serial.dtr() || !USBDevice.configured() || USBDevice.isSuspended()) {
+    stopClicks();
     connected = false;
+    while (Serial.available()) Serial.read();
     delay(10);
     return;
   }
   if (!connected) {
     connected = true;
-    Serial.println(F("RC3 OFF"));
+    Serial.println(F("BG4 OFF"));
   }
+
+  bool stop = false;
+  while (Serial.available()) {
+    int c = Serial.read();
+    if (c == 'x' || c == 'X') stop = true;
+    if (c == '.') lastBeat = millis();
+    if (!stop && mode == OFF && (c == 's' || c == 'w')) {
+      watchdog = (c == 'w');
+      mode = WAIT_REST;
+      quietSince = lastBeat = lastReport = millis();
+      Serial.println(F("WAIT"));
+    }
+  }
+  if (stop) { stopClicks(); Serial.println(F("OFF STOP")); return; }
+  if (mode == OFF) { delay(5); return; }
 
   int v = readENV();
   unsigned long now = millis();
-  char cmd = 0;
-  while (Serial.available()) {
-    int c = Serial.read();
-    if (c == '.') lastBeat = now;
-    if (c == 'x' || c == 'X') cmd = 'x';
-    if (cmd != 'x' && (c == 'p' || c == 'm' || c == 'w')) cmd = c;
+  if (v < 0) { stopClicks(); Serial.println(F("OFF CLIP")); return; }
+  if (watchdog && now - lastBeat >= 1000) {
+    stopClicks(); Serial.println(F("OFF TIMEOUT")); return;
   }
-  if (!Serial.dtr()) { resetState(); connected = false; return; }
-  if (v < 0 || cmd == 'x') {
-    resetState();
-    if (v < 0) { Serial.println(F("OFF CLIP")); delay(100); }
-    else Serial.println(F("OFF STOP"));
-    return;
+  if (now - lastReport >= 200) {
+    lastReport = now;
+    Serial.print(F("ADC=")); Serial.println(v);
   }
-  if (mode != OFF && (now - startMs >= MAX_RUN_MS || (web && now - lastBeat >= 1000))) {
-    resetState();
-    Serial.println(F("OFF TIMEOUT"));
-    return;
-  }
-  if (cmd == 'p') {
-    resetState();
-    mode = PREVIEW;
-    startMs = now;
-    Serial.println(F("PREVIEW"));
-    return;
-  }
-  if (cmd == 'm' || cmd == 'w') {
-    if (mode != PREVIEW || !tested || !ready || lows < LOW_BLOCKS || v > RELEASE || now - lastHit > 20000) {
-      resetState();
-      Serial.println(F("LOCKED"));
-      return;
-    }
-    resetState();
-    mode = LIVE;
-    startMs = lastBeat = now;
-    web = (cmd == 'w');
+
+  if (mode == WAIT_REST) {
+    if (v > RELEASE) quietSince = now;
+    if (now - quietSince < 2000) return;
+    mode = ACTIVE;
+    ready = true;
     digitalWrite(LED_BUILTIN, HIGH);
     Serial.println(F("LIVE"));
+  }
+  if (!ready) {
+    lows = (v <= RELEASE) ? min(lows + 1, LOW_BLOCKS) : 0;
+    if (lows >= LOW_BLOCKS && now - lastClick >= 300) ready = true;
     return;
   }
-  if (now - lastReport >= 100) {
-    lastReport = now;
-    Serial.print(F("ADC="));
-    Serial.println(v);
+  if (v < PRESS) { highs = 0; return; }
+  if (++highs < HIGH_BLOCKS) return;
+  if (Serial.available() || !Serial.dtr() || !USBDevice.configured() || USBDevice.isSuspended()) {
+    highs = HIGH_BLOCKS - 1;
+    return;
   }
-  if (mode == OFF) return;
-
-  // Every click, including the first, must be preceded by stable relaxation.
-  if (v > RELEASE) lows = 0;
-  else if (lows < LOW_BLOCKS) ++lows;
-  if (!ready && lows == LOW_BLOCKS && now - startMs >= 2000 && now - lastHit >= 300) {
-    ready = true;
-    if (mode == PREVIEW && tested) Serial.println(F("ARMABLE"));
-    else Serial.println(F("READY"));
-  }
-  if (!ready || v < PRESS) { highs = 0; return; }
-  if (highs < HIGH_BLOCKS) ++highs;
-  if (highs < HIGH_BLOCKS || Serial.available()) return;  // handle pending stop first
   ready = false;
-  highs = 0;
-  lastHit = now;
-  if (mode == PREVIEW) {
-    if (tested) { resetState(); Serial.println(F("OFF EXTRA")); return; }
-    tested = true;
-    Serial.println(F("TEST"));
-  } else if (mode == LIVE && Serial.dtr()) {
-    Mouse.click(MOUSE_LEFT);
-    Serial.println(F("CLICK"));
-  }
+  highs = lows = 0;
+  lastClick = now;
+  Mouse.click(MOUSE_LEFT);
+  Serial.println(F("CLICK"));
 }
